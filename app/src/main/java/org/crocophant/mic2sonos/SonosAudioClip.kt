@@ -92,6 +92,62 @@ class SonosAudioClip(private val context: Context) {
     }
 
     /**
+     * v1.3 (2026-12-06): ask one speaker for the list of rooms (players) Sonos knows about and
+     * return their IP addresses. Stereo-pair partners, surrounds and subs are not in this list,
+     * so the app can hide them. Returns null if the list cannot be fetched.
+     */
+    suspend fun getRoomIps(anyDeviceIp: String): Set<String>? = withContext(Dispatchers.IO) {
+        var result: Set<String>? = null
+        try {
+            withTimeoutOrNull(8000L) {
+                client.webSocket(
+                    urlString = "wss://$anyDeviceIp:$WEBSOCKET_PORT/websocket/api",
+                    request = {
+                        headers.append("X-Sonos-Api-Key", SONOS_API_KEY)
+                        headers.append("Sec-WebSocket-Protocol", WEBSOCKET_PROTOCOL)
+                    }
+                ) {
+                    val householdId = getHouseholdId() ?: return@webSocket
+                    val command = JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("namespace", "groups:1")
+                            put("command", "getGroups")
+                            put("householdId", householdId)
+                        })
+                        put(JSONObject())
+                    }
+                    send(Frame.Text(command.toString()))
+                    var framesRead = 0
+                    for (frame in incoming) {
+                        if (frame !is Frame.Text) continue
+                        framesRead++
+                        val response = try { JSONArray(frame.readText()) } catch (e: Exception) { null }
+                        val players = response?.optJSONObject(1)?.optJSONArray("players")
+                        if (players != null) {
+                            val ips = mutableSetOf<String>()
+                            for (i in 0 until players.length()) {
+                                val wsUrl = players.getJSONObject(i).optString("websocketUrl", "")
+                                val host = try { java.net.URI(wsUrl).host ?: "" } catch (e: Exception) { "" }
+                                if (host.isEmpty()) continue
+                                ips.add(host)
+                                try {
+                                    java.net.InetAddress.getAllByName(host).forEach { a -> a.hostAddress?.let { ips.add(it) } }
+                                } catch (e: Exception) { }
+                            }
+                            result = ips
+                            break
+                        }
+                        if (framesRead >= 10) break
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "getRoomIps failed via $anyDeviceIp", e)
+        }
+        result
+    }
+
+    /**
      * Play an audio clip on the Sonos device with automatic ducking.
      *
      * @param device The Sonos device to play the clip on

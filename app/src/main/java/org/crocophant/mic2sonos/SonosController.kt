@@ -308,6 +308,9 @@ class SonosController(private val context: Context) {
         return nowPlaying.getNowPlaying(device)
     }
 
+    // v1.3 (2026-12-06): IPs of real rooms (no stereo partners, surrounds or subs)
+    suspend fun getRoomIps(anyDeviceIp: String): Set<String>? = audioClip.getRoomIps(anyDeviceIp)
+
     suspend fun stop(device: SonosDevice) {
         val url = "http://${device.ipAddress}:${device.port}/MediaRenderer/AVTransport/Control"
         val stopBody =

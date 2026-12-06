@@ -197,6 +197,11 @@ class SonosViewModel(
     private val _selectedDevices = MutableStateFlow<Set<SonosDevice>>(emptySet())
     val selectedDevices: StateFlow<Set<SonosDevice>> = _selectedDevices.asStateFlow()
 
+    // v1.3 (2026-12-06): room IPs from Sonos (null = unknown, show everything)
+    @Volatile
+    private var roomIps: Set<String>? = null
+    private var roomIpsCheckedAgainst: Set<String> = emptySet()
+
     private val _devicesWithNowPlaying = MutableStateFlow<List<SonosDevice>>(emptyList())
     val devicesWithNowPlaying: StateFlow<List<SonosDevice>> = _devicesWithNowPlaying.asStateFlow()
 
@@ -369,8 +374,20 @@ class SonosViewModel(
 
         // Initialize with discovered devices (only once)
         viewModelScope.launch {
-            discoveredDevices.collect { devices ->
-                Log.d("SonosViewModel", "Discovered ${devices.size} devices")
+            discoveredDevices.collect { allDevices ->
+                // v1.3 (2026-12-06): show one entry per room - hide stereo-pair partners,
+                // surround speakers and subs, which cannot be addressed on their own
+                if (allDevices.isNotEmpty() && (roomIps == null || allDevices.any { it.ipAddress !in roomIps!! && it.ipAddress !in roomIpsCheckedAgainst })) {
+                    for (candidate in allDevices.take(3)) {
+                        val ips = sonosController.getRoomIps(candidate.ipAddress)
+                        if (ips != null) { roomIps = ips; break }
+                    }
+                    roomIpsCheckedAgainst = allDevices.map { it.ipAddress }.toSet()
+                }
+                val devices = roomIps?.let { rooms ->
+                    allDevices.filter { it.ipAddress in rooms }.ifEmpty { allDevices }
+                } ?: allDevices
+                Log.d("SonosViewModel", "Discovered ${allDevices.size} devices, showing ${devices.size} rooms")
                 // Only update if the device list actually changed
                 val currentIps = _devicesWithNowPlaying.value.map { it.ipAddress }.toSet()
                 val newIps = devices.map { it.ipAddress }.toSet()
@@ -602,17 +619,19 @@ class SonosViewModel(
 
         // Only stop device playback if not using announcement mode
         // In announcement mode, stopping the audio stream will naturally end the clip
+        // v1.3 (2026-12-06): cut the microphone stream first so speakers go silent even if a
+        // stop command fails, then stop playback and report any failure
+        audioStreamer.stop()
         _selectedDevices.value.forEach { device ->
             if (!useAnnouncement || device.ipAddress in fallbackStreamDeviceIps) {
                 try {
                     sonosController.stop(device)
-                } catch (_: Exception) {
-                    // Ignore stop errors
+                } catch (e: Exception) {
+                    _errorMessage.value = "Stop failed on ${device.name}: ${e.message}"
                 }
             }
         }
         fallbackStreamDeviceIps.clear()
-        audioStreamer.stop()
         _recordingState.value = RecordingState.IDLE
     }
 
@@ -771,6 +790,24 @@ fun SonosScreen(
                         .fillMaxWidth(0.9f)
                         .align(Alignment.Center)
                 )
+            }
+
+            // v1.3 (2026-12-06): announcement volume directly on the main screen
+            if (announcementMode) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth(0.9f)
+                        .align(Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Volume $announcementVolume", style = MaterialTheme.typography.bodyMedium)
+                    Slider(
+                        value = announcementVolume.toFloat(),
+                        onValueChange = { viewModel.setAnnouncementVolume(it.toInt()) },
+                        valueRange = 0f..100f,
+                        modifier = Modifier.padding(start = 12.dp).weight(1f)
+                    )
+                }
             }
 
             // Interactive waveform visualizer - serves as play/record button
