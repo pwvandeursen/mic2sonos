@@ -584,6 +584,8 @@ class SonosViewModel(
                         Log.w("SonosViewModel", "Announce failed on ${device.name} ($announceError), falling back to streaming")
                         sonosController.play(device, streamUrl, "Live Microphone", forceRadio = false)
                         fallbackStreamDeviceIps.add(device.ipAddress)
+                        _errorMessage.value =
+                            "${device.name}: announcement unavailable ($announceError) - used streaming instead"
                     }
                 } else {
                     // Use traditional streaming without ducking

@@ -75,6 +75,10 @@ class SonosAudioClip(private val context: Context) {
         override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
     }
 
+    // v1.2 (2026-12-06): reason for the last failed player lookup, shown in the app
+    @Volatile
+    private var lastPlayerLookupDetail: String = ""
+
     private val client = HttpClient(OkHttp) {
         install(WebSockets)
         engine {
@@ -127,8 +131,7 @@ class SonosAudioClip(private val context: Context) {
                         // Step 2: Get player ID for this device via getGroups
                         val playerId = getPlayerId(device.ipAddress, householdId)
                         if (playerId == null) {
-                            errorMessage =
-                                "Failed to get player ID (device may not support AUDIO_CLIP)"
+                            errorMessage = "Player lookup failed: $lastPlayerLookupDetail"
                             return@webSocket
                         }
                         Log.d(TAG, "Got player ID: $playerId")
@@ -225,44 +228,57 @@ class SonosAudioClip(private val context: Context) {
         send(Frame.Text(command.toString()))
         Log.d(TAG, "Sent getGroups command with householdId: $householdId")
 
+        // v1.2 (2026-12-06): read up to 10 frames and skip unrelated event messages instead of
+        // giving up after the first frame; match the speaker by IP or by the hostname in its
+        // websocketUrl; record why the lookup failed so the app can show it.
+        lastPlayerLookupDetail = "no getGroups response from speaker"
+        var framesRead = 0
         for (frame in incoming) {
-            if (frame is Frame.Text) {
-                val responseText = frame.readText()
-                Log.d(TAG, "Received groups: $responseText")
-
-                val response = JSONArray(responseText)
-                if (response.length() >= 2) {
-                    val header = response.getJSONObject(0)
-                    val data = response.getJSONObject(1)
-
-                    if (header.optBoolean("success", false)) {
-                        val players = data.optJSONArray("players")
-                        if (players != null) {
-                            for (i in 0 until players.length()) {
-                                val player = players.getJSONObject(i)
-                                val wsUrl = player.optString("websocketUrl", "")
-                                // Match by IP in the websocket URL
-                                if (wsUrl.contains(deviceIp)) {
-                                    // Check for AUDIO_CLIP capability
-                                    val capabilities = player.optJSONArray("capabilities")
-                                    if (capabilities != null) {
-                                        for (j in 0 until capabilities.length()) {
-                                            if (capabilities.getString(j) == "AUDIO_CLIP") {
-                                                return player.optString("id")
-                                            }
-                                        }
-                                    }
-                                    Log.w(TAG, "Device does not support AUDIO_CLIP capability")
-                                    return null
-                                }
-                            }
-                        }
-                    } else {
-                        Log.e(TAG, "getGroups failed: ${header.optString("type", "unknown")}")
-                    }
-                }
-                break
+            if (frame !is Frame.Text) continue
+            framesRead++
+            val responseText = frame.readText()
+            Log.d(TAG, "Received (getGroups wait): $responseText")
+            val response = try { JSONArray(responseText) } catch (e: Exception) { null }
+            if (response == null || response.length() < 2) {
+                if (framesRead >= 10) break else continue
             }
+            val header = response.getJSONObject(0)
+            val data = response.optJSONObject(1) ?: JSONObject()
+            val players = data.optJSONArray("players")
+            if (players == null) {
+                if (!header.optBoolean("success", true)) {
+                    lastPlayerLookupDetail = "getGroups refused: ${header.optString("type", "unknown")}"
+                    return null
+                }
+                if (framesRead >= 10) break else continue
+            }
+
+            val seen = mutableListOf<String>()
+            for (i in 0 until players.length()) {
+                val player = players.getJSONObject(i)
+                val wsUrl = player.optString("websocketUrl", "")
+                val host = try { java.net.URI(wsUrl).host ?: "" } catch (e: Exception) { "" }
+                seen.add("${player.optString("name", "?")}@$host")
+                val ipMatches = host == deviceIp || wsUrl.contains("//$deviceIp:") ||
+                    (host.isNotEmpty() && try {
+                        java.net.InetAddress.getAllByName(host).any { it.hostAddress == deviceIp }
+                    } catch (e: Exception) { false })
+                if (!ipMatches) continue
+
+                val capabilities = player.optJSONArray("capabilities")
+                if (capabilities == null) {
+                    // Capability list missing: try anyway, loadAudioClip will report if unsupported
+                    return player.optString("id").ifEmpty { null }
+                }
+                val caps = (0 until capabilities.length()).map { capabilities.getString(it) }
+                if ("AUDIO_CLIP" in caps) return player.optString("id")
+                lastPlayerLookupDetail = "speaker has no AUDIO_CLIP capability (has: ${caps.joinToString(",")})"
+                Log.w(TAG, lastPlayerLookupDetail)
+                return null
+            }
+            lastPlayerLookupDetail = "speaker $deviceIp not in groups list (${seen.joinToString("; ")})"
+            Log.w(TAG, lastPlayerLookupDetail)
+            return null
         }
         return null
     }
@@ -310,27 +326,31 @@ class SonosAudioClip(private val context: Context) {
         send(Frame.Text(command.toString()))
         Log.d(TAG, "Sent loadAudioClip command: $command")
 
+        // v1.2 (2026-12-06): skip event messages until the loadAudioClip reply arrives (max 10 frames)
+        var framesRead = 0
         for (frame in incoming) {
-            if (frame is Frame.Text) {
-                val responseText = frame.readText()
-                Log.d(TAG, "AudioClip response: $responseText")
+            if (frame !is Frame.Text) continue
+            framesRead++
+            val responseText = frame.readText()
+            Log.d(TAG, "AudioClip response: $responseText")
 
-                val response = JSONArray(responseText)
-                if (response.length() >= 2) {
-                    val header = response.getJSONObject(0)
-                    val data = response.getJSONObject(1)
-
+            val response = try { JSONArray(responseText) } catch (e: Exception) { null }
+            if (response != null && response.length() >= 2) {
+                val header = response.getJSONObject(0)
+                val data = response.optJSONObject(1) ?: JSONObject()
+                val isReply = header.optString("response", "") == "loadAudioClip" ||
+                    !header.optBoolean("success", true) || data.has("id")
+                if (isReply) {
                     val success = header.optBoolean("success", false)
                     val clipId = data.optString("id", "")
-
                     return AudioClipResponse(
                         success = success,
                         clipId = clipId,
                         error = if (!success) header.optString("type", "Unknown error") else null
                     )
                 }
-                break
             }
+            if (framesRead >= 10) break
         }
 
         return AudioClipResponse(success = false, error = "No response received")
