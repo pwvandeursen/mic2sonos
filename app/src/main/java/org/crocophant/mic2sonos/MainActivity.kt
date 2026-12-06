@@ -560,6 +560,16 @@ class SonosViewModel(
     // v1.2 (2026-12-06): speakers that fell back from announcement to plain streaming in this session
     private val fallbackStreamDeviceIps = mutableSetOf<String>()
 
+    // v1.4 (2026-12-06): what each speaker was playing before streaming took over, by IP
+    private val streamSnapshots = mutableMapOf<String, SonosController.Snapshot>()
+
+    /** Remember what the speaker was playing, set the page volume, then play the microphone. */
+    private suspend fun streamWithResume(device: SonosDevice, streamUrl: String) {
+        sonosController.takeSnapshot(device)?.let { streamSnapshots[device.ipAddress] = it }
+        sonosController.setVolume(device, appSettings.announcementVolume.value)
+        sonosController.play(device, streamUrl, "Live Microphone", forceRadio = false)
+    }
+
     private suspend fun startStreaming() {
         val started = audioStreamer.start()
         if (!started) {
@@ -599,14 +609,14 @@ class SonosViewModel(
                     )
                     if (announceError != null) {
                         Log.w("SonosViewModel", "Announce failed on ${device.name} ($announceError), falling back to streaming")
-                        sonosController.play(device, streamUrl, "Live Microphone", forceRadio = false)
+                        streamWithResume(device, streamUrl)
                         fallbackStreamDeviceIps.add(device.ipAddress)
                         _errorMessage.value =
                             "${device.name}: announcement unavailable ($announceError) - used streaming instead"
                     }
                 } else {
                     // Use traditional streaming without ducking
-                    sonosController.play(device, streamUrl, "Live Microphone", forceRadio = false)
+                    streamWithResume(device, streamUrl)
                 }
             } catch (e: Exception) {
                 _errorMessage.value = "Failed to start playback on ${device.name}: ${e.message}"
@@ -626,6 +636,8 @@ class SonosViewModel(
             if (!useAnnouncement || device.ipAddress in fallbackStreamDeviceIps) {
                 try {
                     sonosController.stop(device)
+                    // v1.4 (2026-12-06): put back what was playing before, at its old volume
+                    streamSnapshots.remove(device.ipAddress)?.let { sonosController.restoreSnapshot(device, it) }
                 } catch (e: Exception) {
                     _errorMessage.value = "Stop failed on ${device.name}: ${e.message}"
                 }
@@ -792,15 +804,16 @@ fun SonosScreen(
                 )
             }
 
-            // v1.3 (2026-12-06): announcement volume directly on the main screen
-            if (announcementMode) {
+            // v1.4 (2026-12-06): page volume always on the main screen (announcement volume in
+            // announcement mode, speaker volume while streaming; the old volume is restored after)
+            run {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth(0.9f)
                         .align(Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Volume $announcementVolume", style = MaterialTheme.typography.bodyMedium)
+                    Text("Page volume $announcementVolume", style = MaterialTheme.typography.bodyMedium)
                     Slider(
                         value = announcementVolume.toFloat(),
                         onValueChange = { viewModel.setAnnouncementVolume(it.toInt()) },

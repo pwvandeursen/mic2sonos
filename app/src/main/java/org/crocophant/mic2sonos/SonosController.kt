@@ -337,5 +337,81 @@ class SonosController(private val context: Context) {
         }
     }
 
+    // ---- v1.4 (2026-12-06): volume control and "resume what was playing" for streaming mode ----
+
+    /** What a speaker was doing before we took it over, so it can be put back afterwards. */
+    data class Snapshot(
+        val uri: String,            // XML-escaped, as returned by the speaker
+        val metadata: String,       // XML-escaped DIDL metadata, as returned by the speaker
+        val track: Int,
+        val relTime: String,
+        val wasPlaying: Boolean,
+        val volume: Int?
+    )
+
+    private suspend fun soap(device: SonosDevice, service: String, action: String, args: String): String? =
+        withContext(Dispatchers.IO) {
+            val path = if (service == "RenderingControl") "RenderingControl" else "AVTransport"
+            val url = "http://${device.ipAddress}:${device.port}/MediaRenderer/$path/Control"
+            val body = """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:$action xmlns:u="urn:schemas-upnp-org:service:$service:1"><InstanceID>0</InstanceID>$args</u:$action></s:Body></s:Envelope>"""
+            try {
+                val response = client.post(url) {
+                    header("SOAPACTION", "\"urn:schemas-upnp-org:service:$service:1#$action\"")
+                    contentType(ContentType.Text.Xml)
+                    setBody(body)
+                }
+                val text = response.bodyAsText()
+                if (response.status.value >= 300) {
+                    Log.w(TAG, "$action on ${device.name} failed: ${response.status} $text")
+                    null
+                } else text
+            } catch (e: Exception) {
+                Log.e(TAG, "$action on ${device.name} failed", e)
+                null
+            }
+        }
+
+    private fun tag(xml: String, name: String): String =
+        Regex("<$name>(.*?)</$name>", RegexOption.DOT_MATCHES_ALL).find(xml)?.groupValues?.get(1) ?: ""
+
+    suspend fun getVolumeLevel(device: SonosDevice): Int? =
+        soap(device, "RenderingControl", "GetVolume", "<Channel>Master</Channel>")
+            ?.let { tag(it, "CurrentVolume").toIntOrNull() }
+
+    suspend fun setVolume(device: SonosDevice, volume: Int): Boolean =
+        soap(device, "RenderingControl", "SetVolume",
+            "<Channel>Master</Channel><DesiredVolume>${volume.coerceIn(0, 100)}</DesiredVolume>") != null
+
+    suspend fun takeSnapshot(device: SonosDevice): Snapshot? {
+        val media = soap(device, "AVTransport", "GetMediaInfo", "") ?: return null
+        val position = soap(device, "AVTransport", "GetPositionInfo", "") ?: ""
+        val transport = soap(device, "AVTransport", "GetTransportInfo", "") ?: ""
+        return Snapshot(
+            uri = tag(media, "CurrentURI"),
+            metadata = tag(media, "CurrentURIMetaData"),
+            track = tag(position, "Track").toIntOrNull() ?: 0,
+            relTime = tag(position, "RelTime"),
+            wasPlaying = tag(transport, "CurrentTransportState") == "PLAYING",
+            volume = getVolumeLevel(device)
+        ).also { Log.d(TAG, "Snapshot ${device.name}: $it") }
+    }
+
+    suspend fun restoreSnapshot(device: SonosDevice, snap: Snapshot) {
+        snap.volume?.let { setVolume(device, it) }
+        if (snap.uri.isEmpty()) return
+        val isQueue = snap.uri.startsWith("x-rincon-queue:")
+        soap(device, "AVTransport", "SetAVTransportURI",
+            "<CurrentURI>${snap.uri}</CurrentURI><CurrentURIMetaData>${if (isQueue) "" else snap.metadata}</CurrentURIMetaData>")
+        if (isQueue && snap.track > 0) {
+            soap(device, "AVTransport", "Seek", "<Unit>TRACK_NR</Unit><Target>${snap.track}</Target>")
+            if (snap.relTime.isNotEmpty() && snap.relTime != "NOT_IMPLEMENTED") {
+                soap(device, "AVTransport", "Seek", "<Unit>REL_TIME</Unit><Target>${snap.relTime}</Target>")
+            }
+        }
+        if (snap.wasPlaying) {
+            soap(device, "AVTransport", "Play", "<Speed>1</Speed>")
+        }
+    }
+
     fun getDeviceIpAddress(): String? = NetworkUtils.getLocalIpAddress(context)
 }
