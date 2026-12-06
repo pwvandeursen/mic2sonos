@@ -540,6 +540,9 @@ class SonosViewModel(
         }
     }
 
+    // v1.2 (2026-12-06): speakers that fell back from announcement to plain streaming in this session
+    private val fallbackStreamDeviceIps = mutableSetOf<String>()
+
     private suspend fun startStreaming() {
         val started = audioStreamer.start()
         if (!started) {
@@ -571,17 +574,17 @@ class SonosViewModel(
                         port,
                         volume = volume
                     )
-                    result.fold(
-                        onSuccess = { response ->
-                            if (!response.success) {
-                                _errorMessage.value =
-                                    "Announce failed on ${device.name}: ${response.error}"
-                            }
-                        },
-                        onFailure = { e ->
-                            _errorMessage.value = "Announce failed on ${device.name}: ${e.message}"
-                        }
+                    // v1.2 (2026-12-06): speakers without announcement support (AUDIO_CLIP, e.g. older
+                    // models such as Play:1) fall back to plain streaming instead of failing
+                    val announceError: String? = result.fold(
+                        onSuccess = { response -> if (response.success) null else (response.error ?: "unknown error") },
+                        onFailure = { e -> e.message ?: "unknown error" }
                     )
+                    if (announceError != null) {
+                        Log.w("SonosViewModel", "Announce failed on ${device.name} ($announceError), falling back to streaming")
+                        sonosController.play(device, streamUrl, "Live Microphone", forceRadio = false)
+                        fallbackStreamDeviceIps.add(device.ipAddress)
+                    }
                 } else {
                     // Use traditional streaming without ducking
                     sonosController.play(device, streamUrl, "Live Microphone", forceRadio = false)
@@ -597,8 +600,8 @@ class SonosViewModel(
 
         // Only stop device playback if not using announcement mode
         // In announcement mode, stopping the audio stream will naturally end the clip
-        if (!useAnnouncement) {
-            _selectedDevices.value.forEach { device ->
+        _selectedDevices.value.forEach { device ->
+            if (!useAnnouncement || device.ipAddress in fallbackStreamDeviceIps) {
                 try {
                     sonosController.stop(device)
                 } catch (_: Exception) {
@@ -606,6 +609,7 @@ class SonosViewModel(
                 }
             }
         }
+        fallbackStreamDeviceIps.clear()
         audioStreamer.stop()
         _recordingState.value = RecordingState.IDLE
     }
